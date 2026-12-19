@@ -1,0 +1,289 @@
+# =============================================================================
+# Registra (student information system): Docker-based deployment
+#
+#   docker compose up -d --build        start everything
+#   docker compose up -d --scale api=4  run 4 API replicas behind the load balancer
+#   docker compose down                 stop (data volumes are kept)
+#
+# Only one port is published on the host: ${HTTP_PORT} -> Nginx.
+# PostgreSQL and Redis sit on an internal network with no route to the outside.
+# =============================================================================
+name: sis
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-api-build: &api-build
+  context: ./api
+  target: runtime
+  args:
+    APP_VERSION: ${APP_VERSION:-2.0.0}
+    BUILD_DATE: ${BUILD_DATE:-unknown}
+
+services:
+  # ---------------------------------------------------------------------------
+  # Edge: Nginx serves the web app and load-balances /api across replicas
+  # ---------------------------------------------------------------------------
+  proxy:
+    build:
+      context: ./frontend
+      args:
+        APP_VERSION: ${APP_VERSION:-2.0.0}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    image: sis/proxy:${APP_VERSION:-2.0.0}
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [frontend]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 128M }
+    restart: unless-stopped
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Application: stateless REST API, horizontally scalable
+  # ---------------------------------------------------------------------------
+  api:
+    build: *api-build
+    image: sis/api:${APP_VERSION:-2.0.0}
+    environment:
+      NODE_ENV: production
+      APP_VERSION: ${APP_VERSION:-2.0.0}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_HOST: db
+      DB_NAME: ${POSTGRES_DB:-sis}
+      DB_USER: ${POSTGRES_USER:-sis}
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      REDIS_URL: redis://redis:6379
+      PROMETHEUS_URL: http://prometheus:9090/prometheus
+      GRAFANA_URL: http://grafana:3000/grafana
+    secrets: [db_password, jwt_secret]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [frontend, backend]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+    restart: unless-stopped
+    logging: *logging
+
+  # One-shot job: applies database migrations and seeds data, then exits
+  migrate:
+    build: *api-build
+    image: sis/api:${APP_VERSION:-2.0.0}
+    command: ["node", "src/db/migrate.js"]
+    environment:
+      NODE_ENV: production
+      DB_HOST: db
+      DB_NAME: ${POSTGRES_DB:-sis}
+      DB_USER: ${POSTGRES_USER:-sis}
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin@2026}
+      STAFF_PASSWORD: ${STAFF_PASSWORD:-Registrar@2026}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-Viewer@2026}
+      SEED_DEMO_DATA: "true"
+    secrets: [db_password]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Data tier (internal network only)
+  # ---------------------------------------------------------------------------
+  db:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sis}
+      POSTGRES_USER: ${POSTGRES_USER:-sis}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [backend]
+    shm_size: 128mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    restart: unless-stopped
+    logging: *logging
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redisdata:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 96M }
+    restart: unless-stopped
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Monitoring
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.external-url=http://localhost:${HTTP_PORT:-8080}/prometheus/
+      - --web.route-prefix=/prometheus/
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - promdata:/prometheus
+    networks: [frontend, backend]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/prometheus/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+    restart: unless-stopped
+    logging: *logging
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SERVER_ROOT_URL: http://localhost:${HTTP_PORT:-8080}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # access is already restricted by Nginx to SIS admins
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/sis-overview.json
+    secrets: [grafana_admin_password]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    networks: [frontend]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+    restart: unless-stopped
+    logging: *logging
+
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.5.4
+    command: ["--nginx.scrape-uri=http://proxy:8081/stub_status"]
+    depends_on: [proxy]
+    networks: [frontend]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.10", memory: 32M }
+    restart: unless-stopped
+    logging: *logging
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_URI: db:5432/${POSTGRES_DB:-sis}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER:-sis}
+      DATA_SOURCE_PASS_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.10", memory: 64M }
+    restart: unless-stopped
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Database administration UI (reached through Nginx at /adminer/, admins only)
+  # ---------------------------------------------------------------------------
+  adminer:
+    image: adminer:6.3.2
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    networks: [frontend, backend]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    restart: unless-stopped
+    logging: *logging
+
+networks:
+  frontend:
+    name: sis_frontend
+  backend:
+    name: sis_backend
+    internal: true        # no outbound internet, no published ports
+
+volumes:
+  pgdata:
+  redisdata:
+  promdata:
+  grafanadata:
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  jwt_secret:
+    file: ./secrets/jwt_secret.txt
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password.txt

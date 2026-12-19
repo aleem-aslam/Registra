@@ -1,0 +1,14 @@
+# Local configuration and secrets
+.env
+secrets/*.txt
+
+# Dependencies and build output
+node_modules/
+backups/
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
